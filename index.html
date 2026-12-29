@@ -253,6 +253,18 @@ table.ex td.below { color: var(--muted); text-decoration: line-through; text-dec
 body.practicing .tabs button:not(#tab-practice) { display: none; }
 body.practicing .seg { pointer-events: none; opacity: .5; }
 
+/* Game check */
+textarea { font: 400 16px/1.4 var(--font-mono); color: inherit; border: 1px solid var(--line); background: var(--surface-2); border-radius: 6px; padding: 8px 10px; width: 100%; min-height: 110px; resize: vertical; }
+#gcNames { flex: 1 1 180px; font-size: 16px; }
+.gc-list { list-style: none; margin: 0; padding: 0; }
+.gc-list > li { padding: 10px 12px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
+.gc-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.gc-top strong { overflow-wrap: anywhere; }
+.gc-ev { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.gc-ev > span:first-child { flex: 1 1 230px; min-width: 0; overflow-wrap: anywhere; }
+.gc-ev b { font-family: var(--font-mono); }
+.gc-line { font-family: var(--font-mono); font-size: .82rem; color: var(--muted); overflow-wrap: anywhere; }
+
 /* Settings */
 .form { display: flex; flex-direction: column; gap: 14px; padding: 12px; }
 .field { display: flex; flex-direction: column; gap: 6px; }
@@ -334,6 +346,7 @@ ol.steps { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column
     <div class="tabs" role="tablist">
       <button role="tab" id="tab-explore" aria-selected="true" type="button">Explorer</button>
       <button role="tab" id="tab-practice" aria-selected="false" type="button">Practice</button>
+      <button role="tab" id="tab-games" aria-selected="false" type="button">Game check</button>
       <button role="tab" id="tab-prep" aria-selected="false" type="button">Prep check</button>
       <button role="tab" id="tab-lines" aria-selected="false" type="button">Saved lines</button>
       <button role="tab" id="tab-settings" aria-selected="false" type="button">Settings</button>
@@ -399,6 +412,31 @@ ol.steps { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column
         <div class="card-head"><h2 class="card-title">This session</h2><span class="card-meta" id="pcProgress"></span></div>
         <ul class="gap-list" id="pcLog"></ul>
       </div>
+    </div>
+
+    <!-- Game check -->
+    <div class="panel" id="panel-games" role="tabpanel" hidden>
+      <div class="card">
+        <div class="card-head"><h2 class="card-title">Game check</h2><span class="card-meta">Did you remember your repertoire?</span></div>
+        <div class="form" style="padding-top:4px">
+          <div class="field">
+            <label for="gcText">Paste one or more games (PGN)</label>
+            <textarea id="gcText" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="1. e4 e5 2. Nf3 …"></textarea>
+          </div>
+          <div class="inline">
+            <button class="btn primary" id="gcRun" type="button">Check</button>
+            <label class="btn" for="gcFile" style="cursor:pointer">Open PGN file…</label>
+            <input type="file" id="gcFile" accept=".pgn,.txt,application/x-chess-pgn,text/plain" multiple hidden>
+            <button class="btn" id="gcClear" type="button" hidden>Clear</button>
+          </div>
+          <div class="field">
+            <label for="gcNames">Your usernames</label>
+            <div class="inline"><input type="text" id="gcNames" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="chess.com name, Lichess name"></div>
+            <span class="help">Used to see which colour you played. Separate them with a comma.</span>
+          </div>
+        </div>
+      </div>
+      <div id="gcResult" class="panel" aria-live="polite"></div>
     </div>
 
     <!-- Prep check -->
@@ -557,7 +595,7 @@ const LS = {
   keys() { try { const out = []; for (let i = 0; i < localStorage.length; i++) out.push(localStorage.key(i)); return out; } catch (e) { return []; } }
 };
 
-let settings = Object.assign({ ratings: [1600, 1800], speeds: ['blitz', 'rapid'], threshold: 0.5, minGames: 30, host: HOSTS[0], engine: true, engineDepth: 20, newPerDay: 10, retention: 0.9 }, LS.get('orc:settings', {}));
+let settings = Object.assign({ ratings: [1600, 1800], speeds: ['blitz', 'rapid'], threshold: 0.5, minGames: 30, host: HOSTS[0], engine: true, engineDepth: 20, newPerDay: 10, retention: 0.9, names: [] }, LS.get('orc:settings', {}));
 let token = LS.get('orc:token', '');
 let rep = LS.get('orc:rep', null);
 if (!rep || !rep.white || !rep.black) rep = { white: { lines: [] }, black: { lines: [] } };
@@ -782,6 +820,137 @@ function importLines(col, lines) {
   return r;
 }
 
+// ---------- Game check (core) ----------
+// Read played games: headers and main line only. Comments, clock times, NAGs and variations are skipped.
+function parseGames(text) {
+  // Far enough to cover the longest saved line plus some room to transpose back
+  const maxPlies = Math.max(36, ...rep.white.lines.concat(rep.black.lines).map(l => l.sans.length + 6));
+  text = String(text).replace(/\r/g, '').replace(/[\u201c\u201d]/g, '"').replace(/^%[^\n]*/gm, ' ');
+  const re = /\{[^}]*\}|\[\s*(\w+)\s+"((?:[^"\\]|\\.)*)"\s*\]|;[^\n]*|[()]|[^\s(){}\[\];]+/g;
+  const games = [];
+  let g = null, m;
+  const start = () => { g = { tags: {}, sans: [], keys: [], bad: null, chess: new Chess(), depth: 0, ended: false }; };
+  const finish = () => {
+    if (!g) return;
+    const v = (g.tags.Variant || 'Standard').toLowerCase();
+    const special = (v !== 'standard' && v !== 'chess') || (g.tags.FEN && g.tags.FEN.split(' ')[0] !== START_FEN.split(' ')[0]);
+    if (g.sans.length || (special && Object.keys(g.tags).length)) games.push({ tags: g.tags, sans: special ? [] : g.sans, keys: g.keys, bad: g.bad, special: !!special });
+    g = null;
+  };
+  while ((m = re.exec(text))) {
+    let tok = m[0];
+    if (tok[0] === '{' || tok[0] === ';') continue;
+    if (m[1]) { if (!g || g.sans.length || g.ended) { finish(); start(); } g.tags[m[1]] = m[2].replace(/\\(.)/g, '$1'); continue; }
+    if (!g || g.ended) { finish(); start(); }
+    if (tok === '(') { g.depth++; continue; }
+    if (tok === ')') { g.depth = Math.max(0, g.depth - 1); continue; }
+    if (g.depth) continue;
+    if (/^(1-0|0-1|1\/2-1\/2|½-½|\*)$/.test(tok)) { g.ended = true; continue; }
+    tok = tok.replace(/^\d+\.+/, '').replace(/^…+/, '');
+    if (!tok || /^\d+$/.test(tok) || tok[0] === '$') continue;
+    tok = tok.replace(/[!?]+$/, '').replace(/^0-0-0/, 'O-O-O').replace(/^0-0/, 'O-O');
+    if (!tok || g.bad || g.sans.length >= maxPlies) continue;
+    if (!g.keys.length) g.keys.push(normKey(g.chess));
+    const mv = g.chess.move(tok, { sloppy: true });
+    if (mv) { g.sans.push(mv.san); g.keys.push(normKey(g.chess)); }
+    else if (g.sans.length) g.bad = tok; // text before the first move is ignored
+  }
+  finish();
+  return games;
+}
+
+// Repertoire lookup for the check: my moves, known positions, prepared opponent replies.
+function buildCheckIndex(col) {
+  const ix = buildIndex(col), replies = new Map();
+  lineStructure(col).forEach(L => L.plies.forEach(p => {
+    if (p.mine) return;
+    if (!replies.has(p.key)) replies.set(p.key, new Map());
+    replies.get(p.key).set(stripSan(p.san), p.san);
+  }));
+  return { moves: ix.moves, pos: ix.pos, replies };
+}
+
+// Follow one game through the repertoire. Positions are compared, so transpositions count.
+// Events: miss (you left your saved move), opp (unprepared reply), end (your saved line stops), back (transposed into the repertoire again).
+function checkGame(col, game, ix) {
+  const sans = game.sans, keys = game.keys, ev = []; // keys[i] = position before ply i
+  let right = 0, out = false;
+  for (let i = 0; i < sans.length; i++) {
+    const k = keys[i], mine = (i % 2 === 0) === (col === 'white');
+    if (!ix.pos.has(k)) { out = true; continue; }
+    if (out) { ev.push({ type: 'back', ply: i }); out = false; }
+    const next = keys[i + 1];
+    if (mine) {
+      const saved = ix.moves.get(k);
+      if (!saved) ev.push({ type: 'end', ply: i });
+      else if (sameSan(saved, sans[i])) right++;
+      else ev.push({ type: 'miss', ply: i, key: k, next, saved, played: sans[i] });
+    } else if (!ix.pos.has(next)) {
+      const r = ix.replies.get(k);
+      ev.push(r ? { type: 'opp', ply: i, key: k, next, played: sans[i], prepared: [...r.values()] } : { type: 'end', ply: i, key: k, next, played: sans[i] });
+    }
+  }
+  return { ev, right, miss: ev.some(e => e.type === 'miss') };
+}
+// History of checked games: { gameId: { c: colour, d: date, t: changed, e: [event], off } }
+// Event: { m: 1 if you forgot a move, k: position before, n: position after, s: move played, l: moves leading there }
+const HIST_MAX = 1500;
+function gameId(g) {
+  const txt = [g.tags.White, g.tags.Black, g.tags.Date || g.tags.UTCDate].map(x => String(x || '').trim().toLowerCase()).join('|') + '|' + g.sans.slice(0, 30).map(stripSan).join(' ');
+  let a = 0xdeadbeef, b = 0x41c6ce57;
+  for (let i = 0; i < txt.length; i++) { const ch = txt.charCodeAt(i); a = Math.imul(a ^ ch, 2654435761); b = Math.imul(b ^ ch, 1597334677); }
+  return (a >>> 0).toString(36) + (b >>> 0).toString(36);
+}
+const histTag = e => (e.m ? 'm' : 'o') + '|' + e.k + '|' + stripSan(e.s);
+function histEvents(sans, ev) {
+  return ev.filter(e => e.key && e.type !== 'added').map(e => ({ m: e.type === 'miss' ? 1 : 0, k: e.key, n: e.next, s: e.played, l: sans.slice(0, e.ply) }));
+}
+// A reply you added after the game was checked is not a move you forgot in that game.
+function markAdded(r, rec, col) {
+  if (!rec || rec.c !== col) return r;
+  const was = new Set(rec.e.filter(e => !e.m).map(e => e.n));
+  r.ev.forEach(e => { if (e.type === 'miss' && was.has(e.key)) e.type = 'added'; });
+  r.miss = r.ev.some(e => e.type === 'miss');
+  return r;
+}
+// Record one checked game. The same game checked again is never counted twice.
+function recordGame(hist, id, col, date, events, now) {
+  const old = hist[id];
+  const base = old && old.c === col ? old.e : [];
+  const seen = new Set(base.map(histTag)), add = events.filter(e => !seen.has(histTag(e)));
+  if (old && old.c === col && !add.length) return false;
+  if (!old && !events.length) return false;
+  hist[id] = { c: col, d: (old && old.d) || date, t: now, e: base.concat(add) };
+  if (old && old.off) hist[id].off = 1;
+  return true;
+}
+function mergeHist(a, b) {
+  const all = Object.assign({}, a);
+  Object.keys(b || {}).forEach(id => { if (!all[id] || (b[id].t || 0) > (all[id].t || 0)) all[id] = b[id]; });
+  let ids = Object.keys(all);
+  if (ids.length > HIST_MAX) ids = ids.sort((x, y) => (all[y].t || 0) - (all[x].t || 0)).slice(0, HIST_MAX);
+  const out = {}; ids.sort().forEach(id => { out[id] = all[id]; });
+  return out;
+}
+// How often each event has happened, over different games.
+function histCounts(hist) {
+  const m = new Map();
+  Object.keys(hist).forEach(id => {
+    const r = hist[id]; if (r.off) return;
+    new Map(r.e.map(e => [histTag(e), e])).forEach((e, tag) => {
+      const key = r.c + '|' + tag, o = m.get(key) || { col: r.c, e, n: 0, last: '' };
+      o.n++; if ((r.d || '') > o.last) o.last = r.d;
+      m.set(key, o);
+    });
+  });
+  return m;
+}
+function gameColor(game, names) {
+  const n = names.map(x => x.trim().toLowerCase()).filter(Boolean);
+  const is = t => n.includes(String(game.tags[t] || '').trim().toLowerCase());
+  return is('White') ? 'white' : is('Black') ? 'black' : null;
+}
+
 // ---------- Spaced repetition (FSRS-4.5, default weights) ----------
 const FSRS_W = [0.4872, 1.4003, 3.7145, 13.8206, 5.1618, 1.2298, 0.8975, 0.031, 1.6474, 0.1367, 1.0461, 2.1072, 0.0793, 0.3246, 1.587, 0.2272, 2.8755];
 const DECAY = -0.5, FACTOR = 19 / 81, DAY = 864e5, RELEARN_MS = 10 * 60e3;
@@ -871,7 +1040,7 @@ function planNextLine(lines, targets, allowedNew, cards) {
 
 // ---------- Sync merge ----------
 // Lines: the more recently edited repertoire (per colour) wins. Practice: per position, the most recent review wins.
-const SYNC_SETTINGS = ['ratings', 'speeds', 'threshold', 'minGames', 'engine', 'engineDepth', 'newPerDay', 'retention', 'mod'];
+const SYNC_SETTINGS = ['ratings', 'speeds', 'threshold', 'minGames', 'engine', 'engineDepth', 'newPerDay', 'retention', 'names', 'mod'];
 function mergeData(local, remote) {
   const out = { rep: {}, srs: {}, settings: null, changedLocal: false };
   ['white', 'black'].forEach(c => {
@@ -903,6 +1072,9 @@ function mergeData(local, remote) {
     }
     out.srs[c] = { cards, day: day || null };
   });
+  const lh = local.hist || {};
+  out.hist = mergeHist(lh, remote.hist);
+  if (JSON.stringify(out.hist) !== JSON.stringify(mergeHist(lh, {}))) out.changedLocal = true;
   const rsx = remote.settings || {};
   if ((rsx.mod || 0) > (local.settings.mod || 0)) {
     out.settings = {};
@@ -1810,15 +1982,16 @@ function renderPrep() {
 
 // ---------- Tabs ----------
 function selectTab(name) {
-  ['explore', 'practice', 'prep', 'lines', 'settings'].forEach(t => {
+  ['explore', 'practice', 'games', 'prep', 'lines', 'settings'].forEach(t => {
     $('tab-' + t).setAttribute('aria-selected', String(t === name));
     $('panel-' + t).hidden = t !== name;
   });
   if (name === 'prep') renderPrep();
   if (name === 'lines') renderLines();
   if (name === 'practice') renderPracticePanel();
+  if (name === 'games') renderGameCheck();
 }
-['explore', 'practice', 'prep', 'lines', 'settings'].forEach(t => $('tab-' + t).onclick = () => selectTab(t));
+['explore', 'practice', 'games', 'prep', 'lines', 'settings'].forEach(t => $('tab-' + t).onclick = () => selectTab(t));
 
 // ---------- Settings ----------
 function renderSettings() {
@@ -1880,7 +2053,7 @@ function download(name, text, type) {
 const stamp = () => new Date().toISOString().slice(0, 10);
 $('exportJson').onclick = () => {
   const s = Object.assign({}, settings); delete s.host;
-  download('repertoire-' + stamp() + '.json', JSON.stringify({ app: 'opening-repertoire', version: 2, exported: new Date().toISOString(), settings: s, rep, srs }, null, 1), 'application/json');
+  download('repertoire-' + stamp() + '.json', JSON.stringify({ app: 'opening-repertoire', version: 2, exported: new Date().toISOString(), settings: s, rep, srs, hist }, null, 1), 'application/json');
 };
 $('exportPgn').onclick = () => {
   const out = [];
@@ -1907,6 +2080,7 @@ $('importJson').onchange = e => {
     $('impYes').onclick = () => {
       rep = { white: { lines: data.rep.white.lines }, black: { lines: data.rep.black.lines } };
       if (data.srs && data.srs.white && data.srs.black) { srs = data.srs; saveSrs(); }
+      if (data.hist) { hist = mergeHist(hist, data.hist); saveHist(); }
       if (data.settings) { settings = Object.assign(settings, data.settings); saveSettings(); renderSettings(); }
       saveRep('both'); analysis = { white: null, black: null };
       box.hidden = true; showToast('Backup imported'); renderLines(); renderPrep(); update();
@@ -2180,6 +2354,203 @@ function finishPractice() {
   if (s.graded) showToast('Session done: ' + s.correct + ' of ' + s.graded + ' correct');
 }
 
+// ---------- Game check ----------
+let GC = null; // { games: [{tags, sans, bad, special, side}] }
+const GC_SHOW = 50;
+let hist = LS.get('orc:hist', {}) || {};
+function saveHist() { hist = mergeHist(hist, {}); markDirty(); if (!LS.set('orc:hist', hist)) showToast('Could not save your game history in this browser.', 5000); }
+// Remember what happened in the games that were just checked
+function gcRecord() {
+  if (!GC) return;
+  const now = Date.now(), ix = {}; let changed = false;
+  GC.games.forEach(g => {
+    const col = g.special ? null : g.side || gameColor(g, settings.names || []);
+    if (!col || !rep[col].lines.length) return;
+    ix[col] = ix[col] || buildCheckIndex(col);
+    const d = String(g.tags.Date || g.tags.UTCDate || '');
+    const date = /^\d{4}\.\d\d\.\d\d$/.test(d) ? d.replace(/\./g, '-') : new Date(now).toISOString().slice(0, 10);
+    if (recordGame(hist, g.id, col, date, histEvents(g.sans, markAdded(checkGame(col, g, ix[col]), hist[g.id], col).ev), now)) changed = true;
+  });
+  if (changed) saveHist();
+}
+const ordinal = n => n + (n % 100 > 10 && n % 100 < 14 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th');
+function runGameCheck(text) {
+  if (text.length < 40000) { doGameCheck(text); return; }
+  $('gcResult').innerHTML = '<div class="notice">Reading the games…</div>';
+  setTimeout(() => doGameCheck(text), 40); // let the message appear first
+}
+function doGameCheck(text) {
+  const games = parseGames(text);
+  if (!games.length) {
+    GC = null; renderGameCheck();
+    $('gcResult').innerHTML = '<div class="notice warn">No readable game found. Copy the whole PGN, including the moves.</div>';
+    return;
+  }
+  games.forEach(g => { g.id = gameId(g); });
+  GC = { games };
+  gcRecord();
+  renderGameCheck();
+  $('gcResult').scrollIntoView({ block: 'start', behavior: 'smooth' });
+}
+function setNames(list) {
+  const seen = new Set();
+  settings.names = list.map(x => x.trim()).filter(x => x && !seen.has(x.toLowerCase()) && seen.add(x.toLowerCase()));
+  saveSettings();
+}
+function gcCard(col, key) { return srs[col].cards[key]; }
+function gcPracticeHTML(col, key) {
+  const card = gcCard(col, key);
+  if (!card) return '';
+  if (card.state === 'learning') return '<span class="pill good">In practice</span>';
+  if (card.state === 'new') return '<span class="pill" title="It will come up in Practice as a new move">Not learned yet</span>';
+  return '<button class="btn small" type="button" data-again="' + col + '|' + escapeHTML(key) + '">Practise again</button>';
+}
+function gcSendToPractice(list) {
+  const now = Date.now(); let n = 0;
+  list.forEach(([col, key]) => {
+    const card = gcCard(col, key);
+    if (card && card.state === 'review') { gradeCard(card, AGAIN, now, settings.retention); n++; }
+  });
+  if (n) { saveSrs(); showToast(n === 1 ? 'Move is due in Practice again' : n + ' moves are due in Practice again'); }
+  renderGameCheck();
+}
+function gcShow(col, sans, ply) {
+  setColor(col);
+  selectTab('explore');
+  setLine(sans.slice(0, Math.max(ply + 8, 20)), ply);
+  $('boardWrap').scrollIntoView({ block: 'start', behavior: 'smooth' });
+}
+const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+
+function renderGameCheck() {
+  if (document.activeElement !== $('gcNames')) $('gcNames').value = (settings.names || []).join(', ');
+  $('gcClear').hidden = !GC;
+  const box = $('gcResult');
+  const ix = {};
+  ['white', 'black'].forEach(c => { syncCards(c, srs[c]); ix[c] = buildCheckIndex(c); });
+  const counts = histCounts(hist);
+  if (!GC) { box.innerHTML = gcHistoryHTML(counts, ix); gcBind(box); return; }
+  const names = settings.names || [];
+  const items = GC.games.map((g, gi) => {
+    const col = g.special ? null : g.side || gameColor(g, names);
+    return { g, gi, col, r: col && rep[col].lines.length ? markAdded(checkGame(col, g, ix[col]), hist[g.id], col) : null };
+  });
+
+  let h = '';
+  // Which player are you?
+  const real = s => s && s.trim() && s.trim() !== '?';
+  const unknown = items.filter(x => !x.col && !x.g.special);
+  const ask = unknown.find(x => real(x.g.tags.White) && real(x.g.tags.Black));
+  if (ask) h += '<div class="notice accent"><strong>Which player are you?</strong><div class="acts">' +
+    ['White', 'Black'].map(t => '<button class="btn small" type="button" data-iam="' + escapeHTML(ask.g.tags[t]) + '"><i class="dot ' + t[0].toLowerCase() + '"></i>' + escapeHTML(ask.g.tags[t]) + '</button>').join('') +
+    '</div><span class="card-meta">The app remembers your answer for other games.</span></div>';
+
+  const seen = (col, e) => { const o = counts.get(col + '|' + histTag({ m: e.type === 'miss' ? 1 : 0, k: e.key, s: e.played })); return o ? o.n : 0; };
+  // Totals across games
+  const done = items.filter(x => x.r);
+  const missMap = new Map(), oppMap = new Map();
+  done.forEach(x => x.r.ev.forEach(e => {
+    if (e.type !== 'miss' && e.type !== 'opp') return;
+    const map = e.type === 'miss' ? missMap : oppMap;
+    const id = x.col + '|' + e.key + (e.type === 'opp' ? '|' + stripSan(e.played) : '');
+    const o = map.get(id) || { n: 0, col: x.col, e, gi: x.gi, played: new Map() };
+    o.n++; o.played.set(e.played, (o.played.get(e.played) || 0) + 1);
+    map.set(id, o);
+  }));
+  const misses = [...missMap.values()].sort((a, b) => b.n - a.n), opps = [...oppMap.values()].sort((a, b) => b.n - a.n);
+  const dot = c => '<i class="dot ' + c[0] + '"></i>';
+  if (done.length > 1) {
+    const clean = done.filter(x => !x.r.miss).length;
+    const canPractise = misses.filter(o => { const c = gcCard(o.col, o.e.key); return c && c.state === 'review'; });
+    h += '<div class="card"><div class="card-head"><h2 class="card-title">Summary</h2><span class="card-meta">' + done.length + ' games checked</span></div>' +
+      '<div class="form" style="padding-top:2px"><div class="pc-stats">' +
+      [[clean, clean === 1 ? 'game without a forgotten move' : 'games without a forgotten move'], [misses.length, misses.length === 1 ? 'position to review' : 'positions to review'], [opps.length, opps.length === 1 ? 'unprepared reply' : 'unprepared replies']]
+        .map(([n, l]) => '<div class="pc-stat"><b>' + n + '</b><span>' + l + '</span></div>').join('') + '</div>' +
+      (canPractise.length > 1 ? '<div class="inline"><button class="btn primary small" type="button" id="gcAll">Practise all ' + canPractise.length + ' forgotten moves</button></div>' : '') + '</div>';
+    const row = (o, txt, extra) => '<li><div class="gc-ev"><span>' + dot(o.col) + ' ' + txt + '</span><span class="card-meta">' + plural(o.n, 'game', 'games') + '</span><button class="btn small" type="button" data-show="' + o.gi + '|' + o.col + '|' + (o.e.ply + (o.e.type === 'opp' ? 1 : 0)) + '">Show</button>' + extra + '</div><div class="gc-line">' + escapeHTML(fmtLine(GC.games[o.gi].sans, 0, o.e.ply) || 'Start position') + '</div></li>';
+    if (misses.length) h += '<div class="card-head"><span class="label">Forgotten moves</span></div><ul class="gc-list">' + misses.slice(0, 15).map(o =>
+      row(o, 'Play <b>' + escapeHTML(o.e.saved) + '</b>, not ' + [...o.played.keys()].map(p => '<b>' + escapeHTML(p) + '</b>').join(' or '), gcPracticeHTML(o.col, o.e.key))).join('') + '</ul>';
+    if (opps.length) h += '<div class="card-head"><span class="label">Replies you have not prepared</span></div><ul class="gc-list">' + opps.slice(0, 15).map(o =>
+      row(o, '<b>' + escapeHTML(fmtLine(GC.games[o.gi].sans, o.e.ply, o.e.ply + 1)) + '</b>', '')).join('') + '</ul>';
+    h += '</div>';
+    GC.toPractise = canPractise.map(o => [o.col, o.e.key]);
+  }
+
+  // Each game
+  h += '<div class="card"><div class="card-head"><h2 class="card-title">' + (items.length === 1 ? 'Your game' : 'Games') + '</h2>' + (items.length > GC_SHOW ? '<span class="card-meta">First ' + GC_SHOW + ' of ' + items.length + ' shown; the summary counts them all</span>' : '') + '</div><ul class="gc-list">' +
+    items.slice(0, GC_SHOW).map(x => gcGameHTML(x, seen)).join('') + '</ul></div>';
+  box.innerHTML = h + gcHistoryHTML(counts, ix);
+  gcBind(box);
+}
+function gcBind(box) {
+
+  box.querySelectorAll('[data-iam]').forEach(b => b.onclick = () => { setNames((settings.names || []).concat(b.dataset.iam)); gcRecord(); renderGameCheck(); });
+  box.querySelectorAll('[data-side]').forEach(b => b.onclick = () => { const [gi, c] = b.dataset.side.split('|'); GC.games[+gi].side = c; gcRecord(); renderGameCheck(); });
+  box.querySelectorAll('[data-again]').forEach(b => b.onclick = () => { const v = b.dataset.again, i = v.indexOf('|'); gcSendToPractice([[v.slice(0, i), v.slice(i + 1)]]); });
+  box.querySelectorAll('[data-show]').forEach(b => b.onclick = () => { const [gi, c, ply] = b.dataset.show.split('|'); gcShow(c, GC.games[+gi].sans, +ply); });
+  box.querySelectorAll('[data-hshow]').forEach(b => b.onclick = () => { const o = GCH[+b.dataset.hshow]; gcShow(o.col, o.e.m ? o.e.l : o.e.l.concat(o.e.s), o.e.l.length + (o.e.m ? 0 : 1)); });
+  box.querySelectorAll('[data-off]').forEach(b => b.onclick = () => { const r = hist[b.dataset.off]; if (!r) return; if (r.off) delete r.off; else r.off = 1; r.t = Date.now(); saveHist(); renderGameCheck(); });
+  if ($('gcAll')) $('gcAll').onclick = () => gcSendToPractice(GC.toPractise);
+}
+// Surprises and forgotten moves that have come up in more than one game, across everything you have checked
+let GCH = [];
+function gcHistoryHTML(counts, ix) {
+  const total = Object.keys(hist).filter(id => !hist[id].off).length;
+  if (!total) return '';
+  const open = [...counts.values()].filter(o => o.e.m ? (x => x && !sameSan(x, o.e.s))(ix[o.col].moves.get(o.e.k)) : ix[o.col].pos.has(o.e.k) && !ix[o.col].pos.has(o.e.n));
+  const by = (a, b) => b.n - a.n || (b.last > a.last ? 1 : -1);
+  const opp = open.filter(o => !o.e.m && o.n > 1).sort(by), miss = open.filter(o => o.e.m && o.n > 1).sort(by);
+  const once = open.filter(o => !o.e.m && o.n === 1).length;
+  GCH = opp.concat(miss).slice(0, 40);
+  const row = o => '<li><div class="gc-ev"><span><i class="dot ' + o.col[0] + '"></i> ' + (o.e.m
+      ? 'Play <b>' + escapeHTML(ix[o.col].moves.get(o.e.k)) + '</b>, not <b>' + escapeHTML(o.e.s) + '</b>'
+      : '<b>' + escapeHTML(fmtLine(o.e.l.concat(o.e.s), o.e.l.length)) + '</b>') + '</span><span class="pill warn">' + o.n + ' games</span><button class="btn small" type="button" data-hshow="' + GCH.indexOf(o) + '">' + (o.e.m ? 'Show' : 'Add a reply') + '</button>' + (o.e.m ? gcPracticeHTML(o.col, o.e.k) : '') + '</div><div class="gc-line">' + escapeHTML(fmtLine(o.e.l) || 'Start position') + '</div></li>';
+  const list = (t, l) => l.length ? '<div class="card-head"><span class="label">' + t + '</span></div><ul class="gc-list">' + l.map(row).join('') + '</ul>' : '';
+  return '<div class="card"><div class="card-head"><h2 class="card-title">Seen more than once</h2><span class="card-meta">All games you have checked</span></div>' +
+    list('Opponent moves without a reply', GCH.filter(o => !o.e.m)) + list('Moves you keep forgetting', GCH.filter(o => o.e.m)) +
+    '<div class="card-foot">' + (GCH.length ? '' : 'Nothing has come up twice yet. ') + (once ? plural(once, 'opponent move without a reply has', 'opponent moves without a reply have') + ' come up once. You will see it here if ' + (once === 1 ? 'it comes' : 'one comes') + ' up again.' : '') + '</div></div>';
+}
+function gcGameHTML({ g, gi, col, r }, seen) {
+  const t = g.tags, nm = s => escapeHTML(s && s !== '?' ? s : 'Unknown');
+  const title = t.White || t.Black ? nm(t.White) + ' – ' + nm(t.Black) : 'Game ' + (gi + 1);
+  const date = t.UTCDate || t.Date || '';
+  const meta = [/^\d{4}/.test(date) ? date.replace(/\./g, '-') : '', t.Result && t.Result !== '*' ? t.Result : ''].filter(Boolean).join(' · ');
+  let pill = '', body = '';
+  const show = (ply, label) => '<button class="btn small" type="button" data-show="' + gi + '|' + col + '|' + ply + '">' + label + '</button>';
+  const at = i => escapeHTML(fmtLine(g.sans, i, i + 1));
+  if (g.special) body = '<span class="card-meta">Skipped: this game does not start from the normal starting position.</span>';
+  else if (!col) body = '<div class="gc-ev"><span>Which colour did you play?</span>' + ['white', 'black'].map(c => '<button class="btn small" type="button" data-side="' + gi + '|' + c + '"><i class="dot ' + c[0] + '"></i>' + (c === 'white' ? 'White' : 'Black') + '</button>').join('') + '</div>';
+  else if (!r) body = '<span class="card-meta">You have no saved lines for ' + (col === 'white' ? 'White' : 'Black') + ' yet.</span>';
+  else {
+    const first = r.ev.find(e => e.type !== 'back');
+    pill = r.miss ? '<span class="pill warn">Forgot a move</span>' : first && first.type === 'opp' ? '<span class="pill">Unprepared reply</span>' : first && first.type === 'added' ? '<span class="pill good">Reply added</span>' : '<span class="pill good">Remembered</span>';
+    body = '<div class="card-meta">You played ' + (col === 'white' ? 'White' : 'Black') + '. ' + (r.right ? plural(r.right, 'repertoire move', 'repertoire moves') + ' played correctly.' : 'No repertoire moves played.') + '</div>';
+    const times = e => { const n = e.key ? seen(col, e) : 0; return n > 1 ? '<span class="pill warn">' + ordinal(n) + ' time</span>' : n === 1 && e.type === 'opp' ? '<span class="pill">First time</span>' : ''; };
+    r.ev.forEach(e => {
+      if (e.type === 'miss') body += '<div class="gc-ev"><span>You played <b>' + at(e.ply) + '</b>. Your repertoire move is <b>' + escapeHTML(e.saved) + '</b>. ' + times(e) + '</span>' + show(e.ply, 'Show') + gcPracticeHTML(col, e.key) + '</div>';
+      else if (e.type === 'added') body += '<div class="gc-ev"><span>Your opponent surprised you with <b>' + at(e.ply - 1) + '</b> and you played <b>' + escapeHTML(e.played) + '</b>. You have since added <b>' + escapeHTML(e.saved) + '</b> as your reply.</span>' + show(e.ply, 'Show') + '</div>';
+      else if (e.type === 'opp') body += '<div class="gc-ev"><span>Your opponent played <b>' + at(e.ply) + '</b>, which you have not prepared. You have ' + e.prepared.map(p => '<b>' + escapeHTML(p) + '</b>').join(', ') + '. ' + times(e) + '</span>' + show(e.ply + 1, 'Add a reply') + '</div>';
+      else if (e.type === 'end') body += '<div class="gc-ev"><span>Your saved line ends ' + (e.ply ? 'after <b>' + at(e.ply - 1) + '</b>' : 'at the start') + '.' + (e.key ? ' Your opponent then played <b>' + at(e.ply) + '</b>. ' + times(e) : '') + '</span>' + show((e.ply % 2 === 0) === (col === 'white') ? e.ply : e.ply + 1, 'Extend it') + '</div>';
+      else body += '<div class="card-meta">Back in your repertoire by transposition after <span class="num">' + at(e.ply - 1) + '</span>.</div>';
+    });
+    if (!r.ev.length) body += '<div class="card-meta">The game ended while you were still in your repertoire.</div>';
+    body += '<div class="gc-line">' + escapeHTML(fmtLine(g.sans, 0, Math.min(g.sans.length, (first ? first.ply : 16) + 4))) + (g.sans.length > (first ? first.ply : 16) + 4 ? ' …' : '') + '</div>';
+  }
+  const rec = hist[g.id];
+  if (r && rec) body += '<div class="gc-ev"><span class="card-meta">' + (rec.off ? 'Not counted in your history.' : 'Counted in your history.') + '</span><button class="switch" type="button" data-off="' + g.id + '">' + (rec.off ? 'Count it' : 'Don’t count') + '</button></div>';
+  if (g.bad) body += '<div class="card-meta">Stopped reading at “' + escapeHTML(g.bad) + '”; the moves before it were checked.</div>';
+  const other = col === 'white' ? 'black' : 'white';
+  return '<li><div class="gc-top">' + (col ? '<i class="dot ' + col[0] + '" title="You played ' + col + '"></i>' : '') + '<strong>' + title + '</strong><span class="card-meta">' + escapeHTML(meta) + '</span>' + pill +
+    (col ? '<button class="switch" type="button" data-side="' + gi + '|' + other + '">Switch to ' + (other === 'white' ? 'White' : 'Black') + '</button>' : '') + '</div>' + body + '</li>';
+}
+$('gcRun').onclick = () => { const t = $('gcText').value; if (!t.trim()) { showToast('Paste a game first.'); return; } runGameCheck(t); };
+$('gcClear').onclick = () => { GC = null; $('gcText').value = ''; renderGameCheck(); };
+$('gcNames').onchange = () => { setNames($('gcNames').value.split(',')); gcRecord(); renderGameCheck(); };
+$('gcFile').onchange = async e => {
+  const files = [...e.target.files]; e.target.value = ''; if (!files.length) return;
+  try { runGameCheck((await Promise.all(files.map(f => f.text()))).join('\n\n')); } catch (err) { showToast('Could not read that file.'); }
+};
+
 // ---------- Sync (secret GitHub Gist) ----------
 var SYNC = { busy: false, again: false, timer: null, last: 0, err: '', state: '' };
 var GIST_FILE = 'opening-repertoire-sync.json';
@@ -2207,7 +2578,7 @@ async function gh(method, url, body) {
 }
 function syncPayload() {
   const s = {}; SYNC_SETTINGS.forEach(k => { s[k] = settings[k]; });
-  return { app: 'opening-repertoire', version: 3, settings: s, rep, srs };
+  return { app: 'opening-repertoire', version: 4, settings: s, rep, srs, hist };
 }
 async function findGist() {
   for (let page = 1; page <= 10; page++) {
@@ -2227,7 +2598,8 @@ async function readGist(id) {
   try { return JSON.parse(text); } catch (e) { return null; }
 }
 function applyMerge(remote) {
-  const m = mergeData({ rep, srs, settings }, remote);
+  const m = mergeData({ rep, srs, settings, hist }, remote);
+  hist = m.hist;
   ['white', 'black'].forEach(c => {
     rep[c] = m.rep[c];
     // update cards in place so a running practice session keeps working on the same objects
@@ -2237,11 +2609,11 @@ function applyMerge(remote) {
     srs[c].day = m.srs[c].day;
   });
   if (m.settings) Object.assign(settings, m.settings);
-  LS.set('orc:rep', rep); LS.set('orc:srs', srs); LS.set('orc:settings', settings);
+  LS.set('orc:rep', rep); LS.set('orc:srs', srs); LS.set('orc:settings', settings); LS.set('orc:hist', hist);
   if (m.changedLocal) {
     idx = buildIndex(color);
     analysis = { white: null, black: null };
-    if (!P) { update(); renderLines(); renderPrep(); renderSettings(); }
+    if (!P) { update(); renderLines(); renderPrep(); renderSettings(); if (!$('panel-games').hidden) renderGameCheck(); }
     renderPracticePanel();
   }
   return m.changedLocal;
@@ -2259,7 +2631,7 @@ async function syncNow() {
     }
     if (remote && remote.rep && remote.srs) applyMerge(remote);
     const mine = syncPayload();
-    const same = remote && JSON.stringify({ s: remote.settings, r: remote.rep, q: remote.srs }) === JSON.stringify({ s: mine.settings, r: mine.rep, q: mine.srs });
+    const same = remote && JSON.stringify({ s: remote.settings, r: remote.rep, q: remote.srs, h: remote.hist }) === JSON.stringify({ s: mine.settings, r: mine.rep, q: mine.srs, h: mine.hist });
     if (!same) {
       const files = {}; files[GIST_FILE] = { content: JSON.stringify(Object.assign({ updated: new Date().toISOString() }, mine)) };
       if (gistId) await gh('PATCH', '/gists/' + gistId, { files });
